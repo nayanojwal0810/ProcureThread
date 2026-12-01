@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
+import tempfile
 import time
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -11,8 +14,10 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.ticker as mticker
+import numpy as np
 import pandas as pd
 import psycopg
+from PIL import Image
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CHARTS_DIR = REPO_ROOT / "outputs" / "charts"
@@ -28,11 +33,23 @@ EXPECTED_EVENTS = 1595923
 EXPECTED_DOCUMENTS = 76349
 EXPECTED_ACTIVITIES = 42
 
+plt.rcParams.update(
+    {
+        "font.family": "DejaVu Sans",
+        "axes.edgecolor": "#374151",
+        "axes.linewidth": 0.9,
+        "text.color": "#111827",
+        "axes.labelcolor": "#111827",
+        "xtick.color": "#111827",
+        "ytick.color": "#111827",
+    }
+)
+
 CATEGORY_LABELS = {
-    "three_way_before_gr": "3-Way Before GR",
-    "three_way_after_gr": "3-Way After GR",
+    "three_way_before_gr": "Three-way: invoice before GR",
+    "three_way_after_gr": "Three-way: invoice after GR",
     "consignment": "Consignment",
-    "two_way": "2-Way",
+    "two_way": "Two-way matching",
     "unresolved": "Unresolved",
 }
 
@@ -72,23 +89,34 @@ def fetch_dataframe(
     return pd.DataFrame(rows, columns=columns)
 
 
-def verify_read_only_connection(cursor: psycopg.Cursor) -> None:
-    """Confirm database is procurethread, session is read-only, and timezone is UTC."""
+def verify_read_only_connection(cursor: psycopg.Cursor) -> dict[str, str]:
+    """Confirm database is procurethread, REPEATABLE READ, READ ONLY, and UTC."""
     cursor.execute(
         """
         SELECT
             current_database(),
+            current_setting('transaction_isolation'),
             current_setting('transaction_read_only'),
             current_setting('TIMEZONE')
         """
     )
-    db_name, is_read_only, tz_name = cursor.fetchone()
+    db_name, isolation_level, is_read_only, tz_name = cursor.fetchone()
     if db_name != "procurethread":
         raise RuntimeError(f"Connected database must be 'procurethread', got '{db_name}'.")
+    if isolation_level != "repeatable read":
+        raise RuntimeError(
+            f"Expected REPEATABLE READ isolation level, got '{isolation_level}'."
+        )
     if is_read_only != "on":
         raise RuntimeError(f"Expected read-only transaction, got '{is_read_only}'.")
     if tz_name != "UTC":
         raise RuntimeError(f"Expected UTC session timezone, got '{tz_name}'.")
+    return {
+        "database": db_name,
+        "transaction_isolation": isolation_level,
+        "transaction_read_only": is_read_only,
+        "timezone": tz_name,
+    }
 
 
 def fetch_population_metrics(cursor: psycopg.Cursor) -> dict[str, Any]:
@@ -154,20 +182,31 @@ def fetch_population_metrics(cursor: psycopg.Cursor) -> dict[str, Any]:
     return {"summary": summary_df.iloc[0].to_dict(), "breakdowns": breakdowns}
 
 
-def fetch_activity_metrics(cursor: psycopg.Cursor) -> dict[str, pd.DataFrame]:
+def fetch_activity_metrics(cursor: psycopg.Cursor) -> dict[str, Any]:
     """Retrieve full activity, category-activity, and pre-2017 activity counts."""
     activity_df = fetch_dataframe(
         cursor,
         """
         SELECT
-            COALESCE(activity_name, '<MISSING>') AS activity_name,
+            activity_name,
             activity_group,
             activity_class,
             COUNT(*) AS event_count,
             COUNT(DISTINCT case_key) AS affected_case_count
         FROM core.purchase_events
         GROUP BY 1, 2, 3
-        ORDER BY event_count DESC, activity_name
+        ORDER BY event_count DESC, activity_name NULLS LAST
+        """,
+    )
+
+    missing_activity_df = fetch_dataframe(
+        cursor,
+        """
+        SELECT
+            COUNT(*) AS missing_activity_events,
+            COUNT(DISTINCT case_key) AS missing_activity_cases
+        FROM core.purchase_events
+        WHERE activity_name IS NULL
         """,
     )
 
@@ -176,7 +215,7 @@ def fetch_activity_metrics(cursor: psycopg.Cursor) -> dict[str, pd.DataFrame]:
         """
         SELECT
             c.category_code,
-            COALESCE(e.activity_name, '<MISSING>') AS activity_name,
+            e.activity_name,
             e.activity_group,
             e.activity_class,
             COUNT(*) AS event_count,
@@ -185,7 +224,7 @@ def fetch_activity_metrics(cursor: psycopg.Cursor) -> dict[str, pd.DataFrame]:
         JOIN core.purchase_cases AS c
             ON e.case_key = c.case_key
         GROUP BY 1, 2, 3, 4
-        ORDER BY c.category_code, event_count DESC, activity_name
+        ORDER BY c.category_code, event_count DESC, activity_name NULLS LAST
         """,
     )
 
@@ -205,6 +244,7 @@ def fetch_activity_metrics(cursor: psycopg.Cursor) -> dict[str, pd.DataFrame]:
 
     return {
         "activities": activity_df,
+        "missing_summary": missing_activity_df.iloc[0].to_dict(),
         "category_activities": category_activity_df,
         "pre_2017_activities": pre_2017_activities_df,
     }
@@ -374,7 +414,7 @@ def fetch_case_level_distributions(cursor: psycopg.Cursor) -> pd.DataFrame:
             COALESCE(pce.distinct_recorded_values, 0)::BIGINT AS distinct_recorded_values,
             COALESCE(pce.order_create_count, 0)::BIGINT AS order_create_count,
             COALESCE(pce.order_create_valid_val_count, 0)::BIGINT AS order_create_valid_val_count,
-            pce.order_create_value::DOUBLE PRECISION AS order_create_value,
+            pce.order_create_value AS order_create_value,
             COALESCE(pce.invoice_receipt_count, 0)::BIGINT AS invoice_receipt_count,
             COALESCE(pce.invoice_receipt_valid_val_count, 0)::BIGINT AS invoice_receipt_valid_val_count
         FROM core.purchase_cases AS c
@@ -399,6 +439,66 @@ def summarize_numeric_series(series: pd.Series) -> dict[str, float]:
     }
 
 
+def summarize_by_category(
+    df: pd.DataFrame,
+    value_col: str,
+    column_order: list[str],
+) -> pd.DataFrame:
+    """Summarize overall and category-level distributions for a numeric column."""
+    records: list[dict[str, Any]] = []
+    if df.empty:
+        return pd.DataFrame(columns=column_order)
+
+    overall = summarize_numeric_series(df[value_col])
+    overall["scope"] = "overall"
+    records.append(overall)
+
+    for category_code in (
+        df.groupby("category_code")["case_key"]
+        .count()
+        .sort_values(ascending=False)
+        .index
+    ):
+        subset = df.loc[df["category_code"] == category_code, value_col]
+        stats = summarize_numeric_series(subset)
+        stats["scope"] = category_code
+        records.append(stats)
+
+    return pd.DataFrame(records)[column_order]
+
+
+def decimal_quantile(sorted_values: list[Decimal], q: Decimal) -> Decimal:
+    """Compute continuous linear-interpolated quantile using exact Decimal arithmetic."""
+    count = len(sorted_values)
+    if count == 0:
+        raise ValueError("Cannot compute quantile of empty Decimal sequence.")
+    if count == 1:
+        return sorted_values[0]
+    pos = q * Decimal(count - 1)
+    lower_idx = int(pos)
+    upper_idx = min(lower_idx + 1, count - 1)
+    fraction = pos - Decimal(lower_idx)
+    lower_val = sorted_values[lower_idx]
+    upper_val = sorted_values[upper_idx]
+    return lower_val + (upper_val - lower_val) * fraction
+
+
+def summarize_decimal_order_values(series: pd.Series) -> dict[str, Any]:
+    """Compute exact min, median, p90, and max over Decimal monetary values."""
+    values = [val if isinstance(val, Decimal) else Decimal(str(val)) for val in series if pd.notna(val)]
+    if not values:
+        raise ValueError("No valid Decimal values found for order-creation summary.")
+    values.sort()
+    return {
+        "count": len(values),
+        "all_decimal": all(isinstance(val, Decimal) for val in series if pd.notna(val)),
+        "min": values[0],
+        "median": decimal_quantile(values, Decimal("0.50")),
+        "p90": decimal_quantile(values, Decimal("0.90")),
+        "max": values[-1],
+    }
+
+
 def build_category_summary(case_df: pd.DataFrame) -> pd.DataFrame:
     """Aggregate case counts, percentages, event counts, and mean events by category."""
     total_cases = len(case_df)
@@ -418,25 +518,11 @@ def build_category_summary(case_df: pd.DataFrame) -> pd.DataFrame:
 
 def build_complexity_table(case_df: pd.DataFrame) -> pd.DataFrame:
     """Compute overall and category-level case event-count distribution stats."""
-    rows: list[dict[str, Any]] = []
-    overall = summarize_numeric_series(case_df["event_count"])
-    overall["scope"] = "overall"
-    rows.append(overall)
-
-    for category_code in (
-        case_df.groupby("category_code")["case_key"]
-        .count()
-        .sort_values(ascending=False)
-        .index
-    ):
-        subset = case_df.loc[case_df["category_code"] == category_code, "event_count"]
-        stats = summarize_numeric_series(subset)
-        stats["scope"] = category_code
-        rows.append(stats)
-
-    return pd.DataFrame(rows)[
-        ["scope", "count", "min", "mean", "median", "p75", "p90", "p95", "max"]
-    ]
+    return summarize_by_category(
+        case_df,
+        "event_count",
+        ["scope", "count", "min", "mean", "median", "p75", "p90", "p95", "max"],
+    )
 
 
 def build_span_comparison(case_df: pd.DataFrame) -> dict[str, Any]:
@@ -445,34 +531,17 @@ def build_span_comparison(case_df: pd.DataFrame) -> dict[str, Any]:
     excluded_pre_2017_cases = int(case_df["has_pre_2017_ts"].sum())
     eligible_excluded_cases = int(eligible_full["has_pre_2017_ts"].sum())
     eligible_sensitivity = eligible_full[~eligible_full["has_pre_2017_ts"]]
-
-    def summarize_by_scope(df: pd.DataFrame) -> pd.DataFrame:
-        records: list[dict[str, Any]] = []
-        if not df.empty:
-            overall = summarize_numeric_series(df["observed_span_days"])
-            overall["scope"] = "overall"
-            records.append(overall)
-            for category_code in (
-                df.groupby("category_code")["case_key"]
-                .count()
-                .sort_values(ascending=False)
-                .index
-            ):
-                subset = df.loc[df["category_code"] == category_code, "observed_span_days"]
-                stats = summarize_numeric_series(subset)
-                stats["scope"] = category_code
-                records.append(stats)
-        return pd.DataFrame(records)[
-            ["scope", "count", "min", "median", "mean", "p90", "p95", "max"]
-        ]
+    cols = ["scope", "count", "min", "median", "mean", "p90", "p95", "max"]
 
     return {
         "full_eligible_cases": int(len(eligible_full)),
         "sensitivity_eligible_cases": int(len(eligible_sensitivity)),
         "excluded_pre_2017_cases_total": excluded_pre_2017_cases,
         "excluded_pre_2017_eligible_cases": eligible_excluded_cases,
-        "full_stats": summarize_by_scope(eligible_full),
-        "sensitivity_stats": summarize_by_scope(eligible_sensitivity),
+        "full_stats": summarize_by_category(eligible_full, "observed_span_days", cols),
+        "sensitivity_stats": summarize_by_category(
+            eligible_sensitivity, "observed_span_days", cols
+        ),
     }
 
 
@@ -482,23 +551,34 @@ def save_category_distribution_chart(
 ) -> None:
     """Save horizontal bar chart of purchasing category counts and share."""
     plot_df = category_df.sort_values("case_count", ascending=False).reset_index(drop=True)
+    total_cases = int(plot_df["case_count"].sum())
     labels = [CATEGORY_LABELS.get(code, code) for code in plot_df["category_code"]]
     colors = [CATEGORY_COLORS.get(code, "#4b5563") for code in plot_df["category_code"]]
 
-    fig, ax = plt.subplots(figsize=(10, 5.2), facecolor="white")
+    fig, ax = plt.subplots(figsize=(11.2, 5.4), facecolor="white")
     ax.set_facecolor("white")
-    bars = ax.barh(labels, plot_df["case_count"], color=colors, height=0.58)
+    bars = ax.barh(labels, plot_df["case_count"], color=colors, height=0.56)
     ax.invert_yaxis()
 
     max_count = float(plot_df["case_count"].max())
-    ax.set_xlim(0, max_count * 1.24)
+    ax.set_xlim(0, max_count * 1.28)
     ax.xaxis.set_major_formatter(mticker.StrMethodFormatter("{x:,.0f}"))
     ax.set_xlabel("Number of Cases", fontsize=11, labelpad=8)
     ax.set_title(
-        "Case Distribution by Purchasing Category (N = 251,734 Cases)",
+        f"Case Distribution by Purchasing Category (N = {total_cases:,} Cases)",
         fontsize=13,
         fontweight="bold",
-        pad=14,
+        pad=22,
+    )
+    ax.text(
+        0.5,
+        1.02,
+        "Note: GR = goods receipt",
+        transform=ax.transAxes,
+        ha="center",
+        va="bottom",
+        fontsize=9.5,
+        color="#4b5563",
     )
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
@@ -526,14 +606,20 @@ def save_case_event_ecdf_chart(
     output_path: Path,
 ) -> None:
     """Save ECDF chart of event counts per case across all purchasing categories."""
-    fig, ax = plt.subplots(figsize=(10, 5.8), facecolor="white")
+    fig, ax = plt.subplots(figsize=(10.5, 5.9), facecolor="white")
     ax.set_facecolor("white")
+
+    shared_max_x = int(case_df["event_count"].max())
+    has_zero_events = bool((case_df["event_count"] == 0).any())
 
     for category_code in category_df["category_code"]:
         subset = case_df.loc[case_df["category_code"] == category_code, "event_count"]
         freq = subset.value_counts().sort_index()
-        x_vals = freq.index.to_numpy()
-        y_vals = freq.cumsum().to_numpy() / len(subset)
+        x_vals = freq.index.to_numpy(dtype=float)
+        y_vals = freq.cumsum().to_numpy(dtype=float) / len(subset)
+        if x_vals[-1] < shared_max_x:
+            x_vals = np.append(x_vals, float(shared_max_x))
+            y_vals = np.append(y_vals, 1.0)
         label = f"{CATEGORY_LABELS.get(category_code, category_code)} (n={len(subset):,})"
         ax.step(
             x_vals,
@@ -544,16 +630,34 @@ def save_case_event_ecdf_chart(
             label=label,
         )
 
-    ax.set_xscale("log")
+    if has_zero_events:
+        ax.set_xscale("symlog", linthresh=1)
+        ax.set_xlim(0, shared_max_x * 1.15)
+        x_label = "Events per Case (symlog scale including zero-event cases)"
+    else:
+        ax.set_xscale("log")
+        ax.set_xlim(1, shared_max_x * 1.15)
+        x_label = "Events per Case (log10 scale, full population)"
+
     ax.set_ylim(0.0, 1.03)
     ax.xaxis.set_major_formatter(mticker.ScalarFormatter())
-    ax.set_xlabel("Events per Case (log10 scale, full population)", fontsize=11, labelpad=8)
+    ax.set_xlabel(x_label, fontsize=11, labelpad=8)
     ax.set_ylabel("Cumulative Proportion of Cases", fontsize=11, labelpad=8)
     ax.set_title(
         "Empirical Cumulative Distribution of Events per Case by Category",
         fontsize=13,
         fontweight="bold",
-        pad=14,
+        pad=22,
+    )
+    ax.text(
+        0.5,
+        1.02,
+        "Note: GR = goods receipt; all curves extended to shared maximum event count",
+        transform=ax.transAxes,
+        ha="center",
+        va="bottom",
+        fontsize=9.5,
+        color="#4b5563",
     )
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
@@ -607,18 +711,19 @@ def save_timestamp_year_chart(
     plt.close(fig)
 
 
-def run_integrity_checks(
+def validate_database_results(
     cursor: psycopg.Cursor,
+    tx_state: dict[str, str],
     population: dict[str, Any],
-    activity_metrics: dict[str, pd.DataFrame],
+    activity_metrics: dict[str, Any],
     event_metrics: dict[str, Any],
     case_df: pd.DataFrame,
     category_df: pd.DataFrame,
-    chart_paths: list[Path],
 ) -> dict[str, Any]:
-    """Validate all reconciliation checks, read-only state, and generated charts."""
+    """Validate all database reconciliation checks before generating charts."""
     summary = population["summary"]
     activities_df = activity_metrics["activities"]
+    missing_summary = activity_metrics["missing_summary"]
     ts_status_df = event_metrics["ts_status"]
     ts_years_df = event_metrics["ts_years"]
     value_status_df = event_metrics["value_status"]
@@ -627,7 +732,8 @@ def run_integrity_checks(
     distinct_docs = int(summary["distinct_documents"])
     total_events_from_cases = int(case_df["event_count"].sum())
     total_events_from_activities = int(activities_df["event_count"].sum())
-    distinct_activities = int(len(activities_df))
+    distinct_activities = int(activities_df["activity_name"].dropna().nunique())
+    missing_activity_events = int(missing_summary["missing_activity_events"])
 
     unparsed_ts_events = int(
         ts_status_df.loc[ts_status_df["timestamp_status"] != "parsed", "event_count"].sum()
@@ -648,6 +754,10 @@ def run_integrity_checks(
         raise RuntimeError(f"Expected {EXPECTED_DOCUMENTS} documents, got {distinct_docs}.")
     if distinct_activities != EXPECTED_ACTIVITIES:
         raise RuntimeError(f"Expected {EXPECTED_ACTIVITIES} activities, got {distinct_activities}.")
+    if missing_activity_events != 0:
+        raise RuntimeError(
+            f"Unexpected missing activity names in events: {missing_activity_events}."
+        )
     if category_case_sum != total_cases or category_event_sum != EXPECTED_EVENTS:
         raise RuntimeError("Category totals do not reconcile with total cases/events.")
     if total_events_from_activities != EXPECTED_EVENTS:
@@ -661,19 +771,16 @@ def run_integrity_checks(
     if not no_txid_assigned:
         raise RuntimeError("Unexpected write transaction ID assigned during read-only run.")
 
-    for chart_path in chart_paths:
-        if not chart_path.is_file() or chart_path.stat().st_size == 0:
-            raise RuntimeError(f"Generated chart missing or empty: {chart_path}")
-        with chart_path.open("rb") as fh:
-            header = fh.read(8)
-        if header != b"\x89PNG\r\n\x1a\n":
-            raise RuntimeError(f"Chart file is not a valid PNG: {chart_path}")
-
     return {
+        "database": tx_state["database"],
+        "transaction_isolation": tx_state["transaction_isolation"],
+        "transaction_read_only": tx_state["transaction_read_only"],
+        "timezone": tx_state["timezone"],
         "cases": total_cases,
         "events": total_events_from_cases,
         "purchase_documents": distinct_docs,
         "activity_labels": distinct_activities,
+        "missing_activity_events": missing_activity_events,
         "category_case_reconciled": category_case_sum == EXPECTED_CASES,
         "category_event_reconciled": category_event_sum == EXPECTED_EVENTS,
         "activity_event_reconciled": total_events_from_activities == EXPECTED_EVENTS,
@@ -683,27 +790,76 @@ def run_integrity_checks(
         ),
         "value_status_reconciled": value_status_sum == EXPECTED_EVENTS,
         "read_only_no_writes": no_txid_assigned,
-        "charts_verified": len(chart_paths),
     }
+
+
+def generate_and_verify_charts(
+    case_df: pd.DataFrame,
+    category_df: pd.DataFrame,
+    ts_years_df: pd.DataFrame,
+    charts_dir: Path,
+) -> list[dict[str, Any]]:
+    """Render charts into a temp directory, verify full Pillow decoding, then replace targets."""
+    charts_dir.mkdir(parents=True, exist_ok=True)
+    filenames = (
+        "category_distribution.png",
+        "case_event_distribution.png",
+        "event_timestamp_distribution.png",
+    )
+    results: list[dict[str, Any]] = []
+
+    with tempfile.TemporaryDirectory() as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str)
+        tmp_paths = [tmp_dir / name for name in filenames]
+
+        save_category_distribution_chart(category_df, tmp_paths[0])
+        save_case_event_ecdf_chart(case_df, category_df, tmp_paths[1])
+        save_timestamp_year_chart(ts_years_df, tmp_paths[2])
+
+        decoded_info: list[tuple[Path, Path, tuple[int, int], str]] = []
+        for tmp_path, name in zip(tmp_paths, filenames):
+            if not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+                raise RuntimeError(f"Generated chart missing or empty: {tmp_path}")
+            with Image.open(tmp_path) as img:
+                img.load()
+                size_px = img.size
+                fmt = str(img.format)
+            decoded_info.append((tmp_path, charts_dir / name, size_px, fmt))
+
+        for tmp_path, dest_path, size_px, fmt in decoded_info:
+            shutil.move(str(tmp_path), str(dest_path))
+            results.append(
+                {
+                    "path": dest_path,
+                    "format": fmt,
+                    "size_px": size_px,
+                    "bytes": dest_path.stat().st_size,
+                }
+            )
+
+    return results
 
 
 def print_results(
     runtime_seconds: float,
     population: dict[str, Any],
     category_df: pd.DataFrame,
-    activity_metrics: dict[str, pd.DataFrame],
+    activity_metrics: dict[str, Any],
     complexity_df: pd.DataFrame,
     case_df: pd.DataFrame,
     event_metrics: dict[str, Any],
     span_comparison: dict[str, Any],
     integrity: dict[str, Any],
-    chart_paths: list[Path],
+    chart_results: list[dict[str, Any]],
 ) -> None:
     """Print complete structured EDA output to stdout."""
     summary = population["summary"]
     breakdowns = population["breakdowns"]
-    activities_df = activity_metrics["activities"]
-    cat_act_df = activity_metrics["category_activities"]
+    activities_df = activity_metrics["activities"].copy()
+    activities_df["activity_name_display"] = activities_df["activity_name"].fillna("<MISSING>")
+    missing_summary = activity_metrics["missing_summary"]
+    cat_act_df = activity_metrics["category_activities"].copy()
+    cat_act_df["activity_name"] = cat_act_df["activity_name"].fillna("<MISSING>")
     pre_2017_act_df = activity_metrics["pre_2017_activities"]
 
     pd.set_option("display.max_rows", 200)
@@ -714,7 +870,11 @@ def print_results(
     print("\n=== POPULATION SUMMARY ===")
     for k, v in summary.items():
         print(f"{k}={v}")
-    print(f"distinct_activities={len(activities_df)}")
+    print(f"distinct_activities={int(activities_df['activity_name'].dropna().nunique())}")
+    print(
+        f"missing_activity_events={int(missing_summary['missing_activity_events'])} "
+        f"missing_activity_cases={int(missing_summary['missing_activity_cases'])}"
+    )
 
     print("\n=== CATEGORY DISTRIBUTION ===")
     print(category_df.to_string(index=False))
@@ -726,7 +886,19 @@ def print_results(
         print(df.head(10).to_string(index=False))
 
     print("\n=== ACTIVITY FREQUENCY SUMMARY (ALL 42) ===")
-    print(activities_df.to_string(index=False))
+    print(
+        activities_df[
+            [
+                "activity_name_display",
+                "activity_group",
+                "activity_class",
+                "event_count",
+                "affected_case_count",
+            ]
+        ]
+        .rename(columns={"activity_name_display": "activity_name"})
+        .to_string(index=False)
+    )
 
     print("\n=== ACTIVITY GROUP & CLASS DISTRIBUTIONS ===")
     group_dist = (
@@ -805,13 +977,14 @@ def print_results(
         f"oc_valid_in_both={int((both_one & (case_df['order_create_valid_val_count'] == 1)).sum())}, "
         f"ir_valid_in_both={int((both_one & (case_df['invoice_receipt_valid_val_count'] == 1)).sum())})"
     )
-    oc_val_series = case_df.loc[one_oc_valid, "order_create_value"]
+    oc_stats = summarize_decimal_order_values(case_df.loc[one_oc_valid, "order_create_value"])
     print(
-        f"order_create_value_stats: count={len(oc_val_series)}, "
-        f"min={oc_val_series.min():.4f}, "
-        f"median={oc_val_series.quantile(0.50, interpolation='linear'):.4f}, "
-        f"p90={oc_val_series.quantile(0.90, interpolation='linear'):.4f}, "
-        f"max={oc_val_series.max():.4f}"
+        f"order_create_value_stats: count={oc_stats['count']}, "
+        f"all_decimal={oc_stats['all_decimal']}, "
+        f"min={oc_stats['min']}, "
+        f"median={oc_stats['median']}, "
+        f"p90={oc_stats['p90']}, "
+        f"max={oc_stats['max']}"
     )
 
     print("\n=== RESOURCE COVERAGE ===")
@@ -823,21 +996,17 @@ def print_results(
         print(f"{k}={v}")
 
     print("\n=== CHARTS ===")
-    for path in chart_paths:
-        print(path.relative_to(REPO_ROOT).as_posix())
+    for item in chart_results:
+        rel_path = item["path"].relative_to(REPO_ROOT).as_posix()
+        print(
+            f"{rel_path}: format={item['format']}, size_px={item['size_px']}, bytes={item['bytes']}"
+        )
 
 
 def main() -> int:
-    """Run read-only exploratory data analysis and generate PNG evidence charts."""
+    """Run read-only exploratory data analysis and generate verified PNG evidence charts."""
     start_time = time.perf_counter()
     config = load_db_config()
-    CHARTS_DIR.mkdir(parents=True, exist_ok=True)
-
-    chart_paths = [
-        CHARTS_DIR / "category_distribution.png",
-        CHARTS_DIR / "case_event_distribution.png",
-        CHARTS_DIR / "event_timestamp_distribution.png",
-    ]
 
     with psycopg.connect(
         host=config["PGHOST"],
@@ -848,9 +1017,11 @@ def main() -> int:
     ) as conn:
         with conn.transaction():
             with conn.cursor() as cursor:
-                cursor.execute("SET TRANSACTION READ ONLY")
+                cursor.execute(
+                    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+                )
                 cursor.execute("SET LOCAL TIME ZONE 'UTC'")
-                verify_read_only_connection(cursor)
+                tx_state = verify_read_only_connection(cursor)
 
                 population = fetch_population_metrics(cursor)
                 activity_metrics = fetch_activity_metrics(cursor)
@@ -861,19 +1032,23 @@ def main() -> int:
                 complexity_df = build_complexity_table(case_df)
                 span_comparison = build_span_comparison(case_df)
 
-                save_category_distribution_chart(category_df, chart_paths[0])
-                save_case_event_ecdf_chart(case_df, category_df, chart_paths[1])
-                save_timestamp_year_chart(event_metrics["ts_years"], chart_paths[2])
-
-                integrity = run_integrity_checks(
+                integrity = validate_database_results(
                     cursor=cursor,
+                    tx_state=tx_state,
                     population=population,
                     activity_metrics=activity_metrics,
                     event_metrics=event_metrics,
                     case_df=case_df,
                     category_df=category_df,
-                    chart_paths=chart_paths,
                 )
+
+    chart_results = generate_and_verify_charts(
+        case_df=case_df,
+        category_df=category_df,
+        ts_years_df=event_metrics["ts_years"],
+        charts_dir=CHARTS_DIR,
+    )
+    integrity["charts_verified"] = len(chart_results)
 
     runtime_seconds = time.perf_counter() - start_time
     print_results(
@@ -886,7 +1061,7 @@ def main() -> int:
         event_metrics=event_metrics,
         span_comparison=span_comparison,
         integrity=integrity,
-        chart_paths=chart_paths,
+        chart_results=chart_results,
     )
     return 0
 

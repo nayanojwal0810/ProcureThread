@@ -9,9 +9,11 @@ from typing import Any
 import psycopg
 from psycopg.types.json import Jsonb
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
 BATCH_SIZE = 1000
 EXPECTED_CASE_COUNT = 251734
 EXPECTED_EVENT_COUNT = 1595923
+INGESTION_LOCK_KEY = 2019081001
 REQUIRED_ENV_VARS = (
     "PGHOST",
     "PGPORT",
@@ -104,7 +106,12 @@ def load_configuration() -> tuple[dict[str, str], Path]:
             f"PGDATABASE must be 'procurethread', got '{config['PGDATABASE']}'."
         )
 
-    xes_path = Path(config["XES_PATH"])
+    raw_xes_path = Path(config["XES_PATH"])
+    xes_path = (
+        raw_xes_path
+        if raw_xes_path.is_absolute()
+        else (REPO_ROOT / raw_xes_path).resolve()
+    )
     if not xes_path.is_file():
         raise FileNotFoundError(f"XES file not found at: {xes_path}")
 
@@ -112,12 +119,20 @@ def load_configuration() -> tuple[dict[str, str], Path]:
 
 
 def verify_database_ready(cursor: psycopg.Cursor) -> None:
-    """Confirm target database is procurethread and raw tables are empty."""
+    """Confirm target database, acquire advisory lock, and verify raw tables are empty."""
     cursor.execute("SELECT current_database()")
     current_db = cursor.fetchone()[0]
     if current_db != "procurethread":
         raise RuntimeError(
             f"Connected database must be 'procurethread', got '{current_db}'."
+        )
+
+    cursor.execute("SELECT pg_try_advisory_xact_lock(%s)", (INGESTION_LOCK_KEY,))
+    lock_acquired = cursor.fetchone()[0]
+    if not lock_acquired:
+        raise RuntimeError(
+            "Concurrent ingestion rejected: could not acquire advisory lock "
+            f"{INGESTION_LOCK_KEY}."
         )
 
     cursor.execute(
@@ -199,9 +214,9 @@ def stream_and_load_xes(
             next_case_key += 1
             trace_depth -= 1
 
-            elem.clear()
             if root is not None:
-                root.clear()
+                root.remove(elem)
+            elem.clear()
 
             if len(case_batch) >= BATCH_SIZE:
                 copy_batch(cursor, case_batch, event_batch)
@@ -268,18 +283,42 @@ def verify_ingestion_integrity(
                     GROUP BY case_key, source_position
                     HAVING COUNT(*) > 1
                 ) AS duplicate_positions
+            ),
+            (
+                SELECT COUNT(*)
+                FROM (
+                    SELECT case_key
+                    FROM raw.purchase_events
+                    GROUP BY case_key
+                    HAVING MIN(source_position) <> 1
+                        OR MAX(source_position) <> COUNT(*)
+                        OR COUNT(*) <> COUNT(DISTINCT source_position)
+                ) AS non_consecutive_positions
             )
         """
     )
-    dup_case_keys, dup_event_keys, orphan_events, dup_positions = cursor.fetchone()
+    (
+        dup_case_keys,
+        dup_event_keys,
+        orphan_events,
+        dup_positions,
+        non_consecutive_positions,
+    ) = cursor.fetchone()
 
-    if dup_case_keys or dup_event_keys or orphan_events or dup_positions:
+    if (
+        dup_case_keys
+        or dup_event_keys
+        or orphan_events
+        or dup_positions
+        or non_consecutive_positions
+    ):
         raise RuntimeError(
             "Integrity check failed: "
             f"dup_case_keys={dup_case_keys}, "
             f"dup_event_keys={dup_event_keys}, "
             f"orphan_events={orphan_events}, "
-            f"dup_positions={dup_positions}."
+            f"dup_positions={dup_positions}, "
+            f"non_consecutive_positions={non_consecutive_positions}."
         )
 
     return {
@@ -291,6 +330,7 @@ def verify_ingestion_integrity(
         "dup_event_keys": dup_event_keys,
         "orphan_events": orphan_events,
         "dup_positions": dup_positions,
+        "non_consecutive_positions": non_consecutive_positions,
     }
 
 
