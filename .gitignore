@@ -1,0 +1,34 @@
+# Raw and compressed datasets
+data/
+*.xes
+*.xes.gz
+*.xes_.gz
+*.gz
+*.zip
+
+# local 
+internal/
+
+# Python virtual environments
+.venv/
+venv/
+env/
+
+# Environment and credentials
+.env
+.env.*
+!.env.example
+
+# Python caches and artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Temporary and log files
+*.tmp
+*.temp
+*.log
+.DS_Store
+Thumbs.db
