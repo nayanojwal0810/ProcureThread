@@ -32,38 +32,30 @@ CREATE TABLE IF NOT EXISTS core.activity_mapping (
     activity_class TEXT NOT NULL
 );
 
-DO $$
-BEGIN
-    IF to_regprocedure('core.attr_value(jsonb,text)') IS NULL THEN
-        EXECUTE $fn$
-            CREATE FUNCTION core.attr_value(payload jsonb, attr_key text)
-            RETURNS text
-            LANGUAGE sql
-            IMMUTABLE
-            STRICT
-            AS $body$
-                SELECT CASE
-                    WHEN jsonb_typeof(payload) <> 'array' THEN NULL
-                    WHEN count(*) = 1 THEN max(
-                        CASE
-                            WHEN jsonb_array_length(COALESCE(elem -> 'children', '[]'::jsonb)) = 0
-                            THEN elem -> 'xml_attributes' ->> 'value'
-                            ELSE NULL
-                        END
-                    )
-                    ELSE NULL
-                END
-                FROM jsonb_array_elements(
-                    CASE
-                        WHEN jsonb_typeof(payload) = 'array' THEN payload
-                        ELSE '[]'::jsonb
-                    END
-                ) AS elem
-                WHERE elem -> 'xml_attributes' ->> 'key' = attr_key;
-            $body$;
-        $fn$;
-    END IF;
-END
+CREATE OR REPLACE FUNCTION core.attr_value(payload jsonb, attr_key text)
+RETURNS text
+LANGUAGE sql
+IMMUTABLE
+STRICT
+AS $$
+    SELECT CASE
+        WHEN jsonb_typeof(payload) <> 'array' THEN NULL
+        WHEN count(*) = 1 THEN max(
+            CASE
+                WHEN elem ->> 'type' IN ('list', 'container') THEN NULL
+                WHEN NOT ((elem -> 'xml_attributes') ? 'value') THEN NULL
+                ELSE elem -> 'xml_attributes' ->> 'value'
+            END
+        )
+        ELSE NULL
+    END
+    FROM jsonb_array_elements(
+        CASE
+            WHEN jsonb_typeof(payload) = 'array' THEN payload
+            ELSE '[]'::jsonb
+        END
+    ) AS elem
+    WHERE elem -> 'xml_attributes' ->> 'key' = attr_key;
 $$;
 
 COMMIT;

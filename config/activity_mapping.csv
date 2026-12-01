@@ -1,0 +1,43 @@
+activity_name,activity_group,activity_class
+Record Goods Receipt,receipt,normal
+Create Purchase Order Item,order,normal
+Record Invoice Receipt,invoice,normal
+Vendor creates invoice,invoice,normal
+Clear Invoice,clearing,normal
+Record Service Entry Sheet,service_entry,normal
+Remove Payment Block,payment_block,context_dependent
+Create Purchase Requisition Item,requisition,normal
+Receive Order Confirmation,confirmation,normal
+Change Quantity,modification,modification
+Change Price,modification,modification
+Delete Purchase Order Item,modification,modification
+Change Approval for Purchase Order,modification,modification
+Cancel Invoice Receipt,correction,correction
+Vendor creates debit memo,invoice,context_dependent
+Change Delivery Indicator,modification,modification
+Cancel Goods Receipt,correction,correction
+SRM: In Transfer to Execution Syst.,system,normal
+SRM: Awaiting Approval,system,normal
+SRM: Complete,system,normal
+SRM: Created,system,normal
+SRM: Document Completed,system,normal
+SRM: Ordered,system,normal
+Release Purchase Order,order,normal
+SRM: Change was Transmitted,system,context_dependent
+Reactivate Purchase Order Item,modification,modification
+Block Purchase Order Item,order_block,context_dependent
+Cancel Subsequent Invoice,correction,correction
+Release Purchase Requisition,requisition,normal
+Change Storage Location,modification,modification
+Update Order Confirmation,modification,modification
+SRM: Deleted,system,context_dependent
+Record Subsequent Invoice,invoice,context_dependent
+Set Payment Block,payment_block,context_dependent
+SRM: Transfer Failed (E.Sys.),system,system_exception
+Change Currency,modification,modification
+Change Final Invoice Indicator,modification,modification
+SRM: Transaction Completed,system,normal
+Change payment term,modification,modification
+SRM: Held,system,context_dependent
+SRM: Incomplete,system,context_dependent
+Change Rejection Indicator,modification,modification
