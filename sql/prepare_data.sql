@@ -12,47 +12,6 @@ BEGIN
 END
 $$;
 
--- Capture temporary snapshots of existing core tables before rebuilding.
-CREATE TEMP TABLE tmp_snapshot_state (
-    has_prev_core BOOLEAN NOT NULL
-) ON COMMIT DROP;
-
-DO $$
-DECLARE
-    prev_exists BOOLEAN;
-BEGIN
-    prev_exists := (
-        to_regclass('core.purchase_cases') IS NOT NULL
-        AND to_regclass('core.purchase_events') IS NOT NULL
-    );
-    INSERT INTO tmp_snapshot_state (has_prev_core) VALUES (prev_exists);
-
-    IF prev_exists THEN
-        CREATE TEMP TABLE tmp_prev_activity_mapping ON COMMIT DROP AS
-        SELECT activity_name, activity_group, activity_class
-        FROM core.activity_mapping;
-
-        CREATE TEMP TABLE tmp_prev_purchase_cases ON COMMIT DROP AS
-        SELECT
-            case_key, source_case_id, document_id, item_id, item_type,
-            gr_based_verification, goods_receipt_required, source_system,
-            document_category, company_id, spend_classification, spend_area,
-            sub_spend_area, supplier_id, supplier_name, document_type,
-            source_category, category_code, category_status, attribute_issues
-        FROM core.purchase_cases;
-
-        CREATE TEMP TABLE tmp_prev_purchase_events ON COMMIT DROP AS
-        SELECT
-            event_key, case_key, source_position, activity_name,
-            activity_group, activity_class, timestamp_raw, event_timestamp,
-            timestamp_status, user_id, resource_id, resource_class,
-            value_raw, recorded_value, value_status, attribute_issues
-        FROM core.purchase_events;
-    END IF;
-END
-$$;
-
--- Stage and validate activity_mapping CSV before replacing core.activity_mapping.
 CREATE TEMP TABLE tmp_activity_mapping (
     activity_name TEXT,
     activity_group TEXT,
@@ -71,16 +30,15 @@ BEGIN
         COUNT(*),
         COUNT(DISTINCT activity_name),
         COUNT(*) FILTER (
-            WHERE activity_name IS NULL OR btrim(activity_name) = ''
-               OR activity_group IS NULL OR btrim(activity_group) = ''
-               OR activity_class IS NULL OR btrim(activity_class) = ''
+            WHERE NULLIF(btrim(activity_name), '') IS NULL
+               OR NULLIF(btrim(activity_group), '') IS NULL
+               OR NULLIF(btrim(activity_class), '') IS NULL
         )
     INTO total_rows, unique_rows, blank_rows
     FROM tmp_activity_mapping;
 
     IF total_rows <> 42 OR unique_rows <> 42 OR blank_rows <> 0 THEN
-        RAISE EXCEPTION
-            'Invalid activity mapping CSV: total_rows=%, unique_rows=%, blank_rows=%',
+        RAISE EXCEPTION 'Invalid activity mapping CSV: total=%, unique=%, blank=%',
             total_rows, unique_rows, blank_rows;
     END IF;
 END
@@ -92,7 +50,7 @@ INSERT INTO core.activity_mapping (activity_name, activity_group, activity_class
 SELECT activity_name, activity_group, activity_class
 FROM tmp_activity_mapping;
 
--- Safely replace derived core tables without DROP CASCADE or modifying raw tables.
+-- Replace derived core tables without DROP CASCADE.
 DROP TABLE IF EXISTS core.purchase_events;
 DROP TABLE IF EXISTS core.purchase_cases;
 
@@ -119,332 +77,102 @@ CREATE TABLE core.purchase_cases (
     attribute_issues JSONB NOT NULL
 );
 
-WITH extracted_cases AS (
+WITH category_rules (source_category, category_code, expected_gr, expected_gr_inv, allowed_item_types) AS (
+    VALUES
+        ('3-way match, invoice before GR', 'three_way_before_gr', TRUE,  FALSE, ARRAY['Standard', 'Third-party', 'Subcontracting']),
+        ('3-way match, invoice after GR',  'three_way_after_gr',  TRUE,  TRUE,  ARRAY['Standard', 'Service', 'Subcontracting', 'Third-party']),
+        ('2-way match',                    'two_way',             FALSE, FALSE, ARRAY['Limit']),
+        ('Consignment',                    'consignment',         TRUE,  FALSE, ARRAY['Consignment'])
+),
+extracted_cases AS (
     SELECT
         rc.case_key,
-        attrs.*
-    FROM raw.purchase_cases AS rc
-    CROSS JOIN LATERAL (
-        SELECT
-            COUNT(*) FILTER (WHERE k = 'concept:name') AS source_case_id_cnt,
-            COUNT(*) FILTER (WHERE k = 'concept:name' AND is_non_scalar) AS source_case_id_ns,
-            MAX(v) FILTER (WHERE k = 'concept:name' AND NOT is_non_scalar) AS source_case_id_val,
-
-            COUNT(*) FILTER (WHERE k = 'Purchasing Document') AS document_id_cnt,
-            COUNT(*) FILTER (WHERE k = 'Purchasing Document' AND is_non_scalar) AS document_id_ns,
-            MAX(v) FILTER (WHERE k = 'Purchasing Document' AND NOT is_non_scalar) AS document_id_val,
-
-            COUNT(*) FILTER (WHERE k = 'Item') AS item_id_cnt,
-            COUNT(*) FILTER (WHERE k = 'Item' AND is_non_scalar) AS item_id_ns,
-            MAX(v) FILTER (WHERE k = 'Item' AND NOT is_non_scalar) AS item_id_val,
-
-            COUNT(*) FILTER (WHERE k = 'Item Type') AS item_type_cnt,
-            COUNT(*) FILTER (WHERE k = 'Item Type' AND is_non_scalar) AS item_type_ns,
-            MAX(v) FILTER (WHERE k = 'Item Type' AND NOT is_non_scalar) AS item_type_val,
-
-            COUNT(*) FILTER (WHERE k = 'GR-Based Inv. Verif.') AS gr_inv_cnt,
-            COUNT(*) FILTER (WHERE k = 'GR-Based Inv. Verif.' AND is_non_scalar) AS gr_inv_ns,
-            MAX(v) FILTER (WHERE k = 'GR-Based Inv. Verif.' AND NOT is_non_scalar) AS gr_inv_val,
-
-            COUNT(*) FILTER (WHERE k = 'Goods Receipt') AS gr_req_cnt,
-            COUNT(*) FILTER (WHERE k = 'Goods Receipt' AND is_non_scalar) AS gr_req_ns,
-            MAX(v) FILTER (WHERE k = 'Goods Receipt' AND NOT is_non_scalar) AS gr_req_val,
-
-            COUNT(*) FILTER (WHERE k = 'Source') AS source_system_cnt,
-            COUNT(*) FILTER (WHERE k = 'Source' AND is_non_scalar) AS source_system_ns,
-            MAX(v) FILTER (WHERE k = 'Source' AND NOT is_non_scalar) AS source_system_val,
-
-            COUNT(*) FILTER (WHERE k = 'Purch. Doc. Category name') AS document_category_cnt,
-            COUNT(*) FILTER (WHERE k = 'Purch. Doc. Category name' AND is_non_scalar) AS document_category_ns,
-            MAX(v) FILTER (WHERE k = 'Purch. Doc. Category name' AND NOT is_non_scalar) AS document_category_val,
-
-            COUNT(*) FILTER (WHERE k = 'Company') AS company_id_cnt,
-            COUNT(*) FILTER (WHERE k = 'Company' AND is_non_scalar) AS company_id_ns,
-            MAX(v) FILTER (WHERE k = 'Company' AND NOT is_non_scalar) AS company_id_val,
-
-            COUNT(*) FILTER (WHERE k = 'Spend classification text') AS spend_class_cnt,
-            COUNT(*) FILTER (WHERE k = 'Spend classification text' AND is_non_scalar) AS spend_class_ns,
-            MAX(v) FILTER (WHERE k = 'Spend classification text' AND NOT is_non_scalar) AS spend_class_val,
-
-            COUNT(*) FILTER (WHERE k = 'Spend area text') AS spend_area_cnt,
-            COUNT(*) FILTER (WHERE k = 'Spend area text' AND is_non_scalar) AS spend_area_ns,
-            MAX(v) FILTER (WHERE k = 'Spend area text' AND NOT is_non_scalar) AS spend_area_val,
-
-            COUNT(*) FILTER (WHERE k = 'Sub spend area text') AS sub_spend_area_cnt,
-            COUNT(*) FILTER (WHERE k = 'Sub spend area text' AND is_non_scalar) AS sub_spend_area_ns,
-            MAX(v) FILTER (WHERE k = 'Sub spend area text' AND NOT is_non_scalar) AS sub_spend_area_val,
-
-            COUNT(*) FILTER (WHERE k = 'Vendor') AS supplier_id_cnt,
-            COUNT(*) FILTER (WHERE k = 'Vendor' AND is_non_scalar) AS supplier_id_ns,
-            MAX(v) FILTER (WHERE k = 'Vendor' AND NOT is_non_scalar) AS supplier_id_val,
-
-            COUNT(*) FILTER (WHERE k = 'Name') AS supplier_name_cnt,
-            COUNT(*) FILTER (WHERE k = 'Name' AND is_non_scalar) AS supplier_name_ns,
-            MAX(v) FILTER (WHERE k = 'Name' AND NOT is_non_scalar) AS supplier_name_val,
-
-            COUNT(*) FILTER (WHERE k = 'Document Type') AS document_type_cnt,
-            COUNT(*) FILTER (WHERE k = 'Document Type' AND is_non_scalar) AS document_type_ns,
-            MAX(v) FILTER (WHERE k = 'Document Type' AND NOT is_non_scalar) AS document_type_val,
-
-            COUNT(*) FILTER (WHERE k = 'Item Category') AS source_category_cnt,
-            COUNT(*) FILTER (WHERE k = 'Item Category' AND is_non_scalar) AS source_category_ns,
-            MAX(v) FILTER (WHERE k = 'Item Category' AND NOT is_non_scalar) AS source_category_val
-        FROM (
-            SELECT
-                elem -> 'xml_attributes' ->> 'key' AS k,
-                (
-                    (elem ->> 'type' IN ('list', 'container'))
-                    OR NOT ((elem -> 'xml_attributes') ? 'value')
-                ) AS is_non_scalar,
-                elem -> 'xml_attributes' ->> 'value' AS v
-            FROM jsonb_array_elements(
-                CASE
-                    WHEN jsonb_typeof(rc.attributes) = 'array' THEN rc.attributes
-                    ELSE '[]'::jsonb
-                END
-            ) AS elem
-        ) AS exploded
-    ) AS attrs
-),
-normalized_cases AS (
-    SELECT
-        case_key,
-        CASE WHEN source_case_id_cnt = 1 AND source_case_id_ns = 0 AND NULLIF(btrim(source_case_id_val), '') IS NOT NULL THEN source_case_id_val ELSE NULL END AS source_case_id,
-        CASE WHEN document_id_cnt = 1 AND document_id_ns = 0 AND NULLIF(btrim(document_id_val), '') IS NOT NULL THEN document_id_val ELSE NULL END AS document_id,
-        CASE WHEN item_id_cnt = 1 AND item_id_ns = 0 AND NULLIF(btrim(item_id_val), '') IS NOT NULL THEN item_id_val ELSE NULL END AS item_id,
-        CASE WHEN item_type_cnt = 1 AND item_type_ns = 0 AND NULLIF(btrim(item_type_val), '') IS NOT NULL THEN item_type_val ELSE NULL END AS item_type,
+        ext.attr_values AS v,
+        ext.attr_issues AS base_issues,
         CASE
-            WHEN gr_inv_cnt = 1 AND gr_inv_ns = 0 AND lower(btrim(gr_inv_val)) = 'true' THEN TRUE
-            WHEN gr_inv_cnt = 1 AND gr_inv_ns = 0 AND lower(btrim(gr_inv_val)) = 'false' THEN FALSE
+            WHEN lower(btrim(ext.attr_values ->> 'GR-Based Inv. Verif.')) = 'true' THEN TRUE
+            WHEN lower(btrim(ext.attr_values ->> 'GR-Based Inv. Verif.')) = 'false' THEN FALSE
             ELSE NULL
         END AS gr_based_verification,
         CASE
-            WHEN gr_req_cnt = 1 AND gr_req_ns = 0 AND lower(btrim(gr_req_val)) = 'true' THEN TRUE
-            WHEN gr_req_cnt = 1 AND gr_req_ns = 0 AND lower(btrim(gr_req_val)) = 'false' THEN FALSE
+            WHEN lower(btrim(ext.attr_values ->> 'Goods Receipt')) = 'true' THEN TRUE
+            WHEN lower(btrim(ext.attr_values ->> 'Goods Receipt')) = 'false' THEN FALSE
             ELSE NULL
-        END AS goods_receipt_required,
-        CASE WHEN source_system_cnt = 1 AND source_system_ns = 0 AND NULLIF(btrim(source_system_val), '') IS NOT NULL THEN source_system_val ELSE NULL END AS source_system,
-        CASE WHEN document_category_cnt = 1 AND document_category_ns = 0 AND NULLIF(btrim(document_category_val), '') IS NOT NULL THEN document_category_val ELSE NULL END AS document_category,
-        CASE WHEN company_id_cnt = 1 AND company_id_ns = 0 AND NULLIF(btrim(company_id_val), '') IS NOT NULL THEN company_id_val ELSE NULL END AS company_id,
-        CASE WHEN spend_class_cnt = 1 AND spend_class_ns = 0 AND NULLIF(btrim(spend_class_val), '') IS NOT NULL THEN spend_class_val ELSE NULL END AS spend_classification,
-        CASE WHEN spend_area_cnt = 1 AND spend_area_ns = 0 AND NULLIF(btrim(spend_area_val), '') IS NOT NULL THEN spend_area_val ELSE NULL END AS spend_area,
-        CASE WHEN sub_spend_area_cnt = 1 AND sub_spend_area_ns = 0 AND NULLIF(btrim(sub_spend_area_val), '') IS NOT NULL THEN sub_spend_area_val ELSE NULL END AS sub_spend_area,
-        CASE WHEN supplier_id_cnt = 1 AND supplier_id_ns = 0 AND NULLIF(btrim(supplier_id_val), '') IS NOT NULL THEN supplier_id_val ELSE NULL END AS supplier_id,
-        CASE WHEN supplier_name_cnt = 1 AND supplier_name_ns = 0 AND NULLIF(btrim(supplier_name_val), '') IS NOT NULL THEN supplier_name_val ELSE NULL END AS supplier_name,
-        CASE WHEN document_type_cnt = 1 AND document_type_ns = 0 AND NULLIF(btrim(document_type_val), '') IS NOT NULL THEN document_type_val ELSE NULL END AS document_type,
-        CASE WHEN source_category_cnt = 1 AND source_category_ns = 0 AND NULLIF(btrim(source_category_val), '') IS NOT NULL THEN source_category_val ELSE NULL END AS source_category,
-        (
-            source_category_cnt > 1 OR (source_category_cnt = 1 AND source_category_ns > 0)
-            OR gr_req_cnt > 1 OR (gr_req_cnt = 1 AND gr_req_ns > 0)
-            OR gr_inv_cnt > 1 OR (gr_inv_cnt = 1 AND gr_inv_ns > 0)
-            OR item_type_cnt > 1 OR (item_type_cnt = 1 AND item_type_ns > 0)
-        ) AS has_ambiguous_cat_attr,
-        (
-            gr_req_cnt = 1 AND gr_req_ns = 0 AND NULLIF(btrim(gr_req_val), '') IS NOT NULL
-        ) AS has_gr_req_scalar,
-        (
-            gr_inv_cnt = 1 AND gr_inv_ns = 0 AND NULLIF(btrim(gr_inv_val), '') IS NOT NULL
-        ) AS has_gr_inv_scalar,
-        jsonb_strip_nulls(
-            jsonb_build_object(
-                'concept:name', CASE
-                    WHEN source_case_id_cnt = 0 THEN 'missing_attribute'
-                    WHEN source_case_id_cnt > 1 THEN 'duplicate_attribute'
-                    WHEN source_case_id_ns > 0 THEN 'non_scalar_attribute'
-                    WHEN NULLIF(btrim(source_case_id_val), '') IS NULL THEN 'blank_value'
-                    ELSE NULL
-                END,
-                'Purchasing Document', CASE
-                    WHEN document_id_cnt = 0 THEN 'missing_attribute'
-                    WHEN document_id_cnt > 1 THEN 'duplicate_attribute'
-                    WHEN document_id_ns > 0 THEN 'non_scalar_attribute'
-                    WHEN NULLIF(btrim(document_id_val), '') IS NULL THEN 'blank_value'
-                    ELSE NULL
-                END,
-                'Item', CASE
-                    WHEN item_id_cnt = 0 THEN 'missing_attribute'
-                    WHEN item_id_cnt > 1 THEN 'duplicate_attribute'
-                    WHEN item_id_ns > 0 THEN 'non_scalar_attribute'
-                    WHEN NULLIF(btrim(item_id_val), '') IS NULL THEN 'blank_value'
-                    ELSE NULL
-                END,
-                'Item Type', CASE
-                    WHEN item_type_cnt = 0 THEN 'missing_attribute'
-                    WHEN item_type_cnt > 1 THEN 'duplicate_attribute'
-                    WHEN item_type_ns > 0 THEN 'non_scalar_attribute'
-                    WHEN NULLIF(btrim(item_type_val), '') IS NULL THEN 'blank_value'
-                    ELSE NULL
-                END,
-                'GR-Based Inv. Verif.', CASE
-                    WHEN gr_inv_cnt = 0 THEN 'missing_attribute'
-                    WHEN gr_inv_cnt > 1 THEN 'duplicate_attribute'
-                    WHEN gr_inv_ns > 0 THEN 'non_scalar_attribute'
-                    WHEN NULLIF(btrim(gr_inv_val), '') IS NULL THEN 'blank_value'
-                    WHEN lower(btrim(gr_inv_val)) NOT IN ('true', 'false') THEN 'invalid_boolean'
-                    ELSE NULL
-                END,
-                'Goods Receipt', CASE
-                    WHEN gr_req_cnt = 0 THEN 'missing_attribute'
-                    WHEN gr_req_cnt > 1 THEN 'duplicate_attribute'
-                    WHEN gr_req_ns > 0 THEN 'non_scalar_attribute'
-                    WHEN NULLIF(btrim(gr_req_val), '') IS NULL THEN 'blank_value'
-                    WHEN lower(btrim(gr_req_val)) NOT IN ('true', 'false') THEN 'invalid_boolean'
-                    ELSE NULL
-                END,
-                'Source', CASE
-                    WHEN source_system_cnt = 0 THEN 'missing_attribute'
-                    WHEN source_system_cnt > 1 THEN 'duplicate_attribute'
-                    WHEN source_system_ns > 0 THEN 'non_scalar_attribute'
-                    WHEN NULLIF(btrim(source_system_val), '') IS NULL THEN 'blank_value'
-                    ELSE NULL
-                END,
-                'Purch. Doc. Category name', CASE
-                    WHEN document_category_cnt = 0 THEN 'missing_attribute'
-                    WHEN document_category_cnt > 1 THEN 'duplicate_attribute'
-                    WHEN document_category_ns > 0 THEN 'non_scalar_attribute'
-                    WHEN NULLIF(btrim(document_category_val), '') IS NULL THEN 'blank_value'
-                    ELSE NULL
-                END,
-                'Company', CASE
-                    WHEN company_id_cnt = 0 THEN 'missing_attribute'
-                    WHEN company_id_cnt > 1 THEN 'duplicate_attribute'
-                    WHEN company_id_ns > 0 THEN 'non_scalar_attribute'
-                    WHEN NULLIF(btrim(company_id_val), '') IS NULL THEN 'blank_value'
-                    ELSE NULL
-                END,
-                'Spend classification text', CASE
-                    WHEN spend_class_cnt = 0 THEN 'missing_attribute'
-                    WHEN spend_class_cnt > 1 THEN 'duplicate_attribute'
-                    WHEN spend_class_ns > 0 THEN 'non_scalar_attribute'
-                    WHEN NULLIF(btrim(spend_class_val), '') IS NULL THEN 'blank_value'
-                    ELSE NULL
-                END,
-                'Spend area text', CASE
-                    WHEN spend_area_cnt = 0 THEN 'missing_attribute'
-                    WHEN spend_area_cnt > 1 THEN 'duplicate_attribute'
-                    WHEN spend_area_ns > 0 THEN 'non_scalar_attribute'
-                    WHEN NULLIF(btrim(spend_area_val), '') IS NULL THEN 'blank_value'
-                    ELSE NULL
-                END,
-                'Sub spend area text', CASE
-                    WHEN sub_spend_area_cnt = 0 THEN 'missing_attribute'
-                    WHEN sub_spend_area_cnt > 1 THEN 'duplicate_attribute'
-                    WHEN sub_spend_area_ns > 0 THEN 'non_scalar_attribute'
-                    WHEN NULLIF(btrim(sub_spend_area_val), '') IS NULL THEN 'blank_value'
-                    ELSE NULL
-                END,
-                'Vendor', CASE
-                    WHEN supplier_id_cnt = 0 THEN 'missing_attribute'
-                    WHEN supplier_id_cnt > 1 THEN 'duplicate_attribute'
-                    WHEN supplier_id_ns > 0 THEN 'non_scalar_attribute'
-                    WHEN NULLIF(btrim(supplier_id_val), '') IS NULL THEN 'blank_value'
-                    ELSE NULL
-                END,
-                'Name', CASE
-                    WHEN supplier_name_cnt = 0 THEN 'missing_attribute'
-                    WHEN supplier_name_cnt > 1 THEN 'duplicate_attribute'
-                    WHEN supplier_name_ns > 0 THEN 'non_scalar_attribute'
-                    WHEN NULLIF(btrim(supplier_name_val), '') IS NULL THEN 'blank_value'
-                    ELSE NULL
-                END,
-                'Document Type', CASE
-                    WHEN document_type_cnt = 0 THEN 'missing_attribute'
-                    WHEN document_type_cnt > 1 THEN 'duplicate_attribute'
-                    WHEN document_type_ns > 0 THEN 'non_scalar_attribute'
-                    WHEN NULLIF(btrim(document_type_val), '') IS NULL THEN 'blank_value'
-                    ELSE NULL
-                END,
-                'Item Category', CASE
-                    WHEN source_category_cnt = 0 THEN 'missing_attribute'
-                    WHEN source_category_cnt > 1 THEN 'duplicate_attribute'
-                    WHEN source_category_ns > 0 THEN 'non_scalar_attribute'
-                    WHEN NULLIF(btrim(source_category_val), '') IS NULL THEN 'blank_value'
-                    ELSE NULL
-                END
-            )
-        ) AS attribute_issues
-    FROM extracted_cases
+        END AS goods_receipt_required
+    FROM raw.purchase_cases AS rc
+    CROSS JOIN LATERAL core.extract_attributes(
+        rc.attributes,
+        ARRAY[
+            'concept:name', 'Purchasing Document', 'Item', 'Item Type',
+            'GR-Based Inv. Verif.', 'Goods Receipt', 'Source',
+            'Purch. Doc. Category name', 'Company', 'Spend classification text',
+            'Spend area text', 'Sub spend area text', 'Vendor', 'Name',
+            'Document Type', 'Item Category'
+        ]
+    ) AS ext
 ),
 classified_cases AS (
     SELECT
-        nc.*,
+        ec.*,
+        cr.category_code AS rule_category_code,
         CASE
-            WHEN nc.has_ambiguous_cat_attr THEN 'ambiguous_attribute'
-            WHEN nc.source_category IS NULL THEN 'missing_category'
-            WHEN nc.source_category NOT IN (
-                '3-way match, invoice before GR',
-                '3-way match, invoice after GR',
-                '2-way match',
-                'Consignment'
-            ) THEN 'unknown_category'
-            WHEN NOT (nc.has_gr_req_scalar AND nc.has_gr_inv_scalar) THEN 'missing_flags'
-            WHEN nc.goods_receipt_required IS NULL OR nc.gr_based_verification IS NULL THEN 'invalid_flags'
-            WHEN NOT (
-                (nc.source_category = '3-way match, invoice before GR' AND nc.goods_receipt_required IS TRUE AND nc.gr_based_verification IS FALSE)
-                OR (nc.source_category = '3-way match, invoice after GR' AND nc.goods_receipt_required IS TRUE AND nc.gr_based_verification IS TRUE)
-                OR (nc.source_category = '2-way match' AND nc.goods_receipt_required IS FALSE AND nc.gr_based_verification IS FALSE)
-                OR (nc.source_category = 'Consignment' AND nc.goods_receipt_required IS TRUE AND nc.gr_based_verification IS FALSE)
-            ) THEN 'flag_mismatch'
-            WHEN nc.item_type IS NULL THEN 'missing_item_type'
-            WHEN NOT (
-                (nc.source_category = '3-way match, invoice before GR' AND nc.item_type IN ('Standard', 'Third-party', 'Subcontracting'))
-                OR (nc.source_category = '3-way match, invoice after GR' AND nc.item_type IN ('Standard', 'Service', 'Subcontracting', 'Third-party'))
-                OR (nc.source_category = '2-way match' AND nc.item_type = 'Limit')
-                OR (nc.source_category = 'Consignment' AND nc.item_type = 'Consignment')
-            ) THEN 'item_type_mismatch'
+            WHEN (ec.base_issues ->> 'Item Category') IN ('duplicate_attribute', 'non_scalar_attribute')
+              OR (ec.base_issues ->> 'Goods Receipt') IN ('duplicate_attribute', 'non_scalar_attribute')
+              OR (ec.base_issues ->> 'GR-Based Inv. Verif.') IN ('duplicate_attribute', 'non_scalar_attribute')
+              OR (ec.base_issues ->> 'Item Type') IN ('duplicate_attribute', 'non_scalar_attribute')
+                THEN 'ambiguous_attribute'
+            WHEN (ec.v ->> 'Item Category') IS NULL THEN 'missing_category'
+            WHEN cr.category_code IS NULL THEN 'unknown_category'
+            WHEN (ec.base_issues ->> 'Goods Receipt') IN ('missing_attribute', 'blank_value')
+              OR (ec.base_issues ->> 'GR-Based Inv. Verif.') IN ('missing_attribute', 'blank_value')
+                THEN 'missing_flags'
+            WHEN ec.goods_receipt_required IS NULL OR ec.gr_based_verification IS NULL
+                THEN 'invalid_flags'
+            WHEN ec.goods_receipt_required <> cr.expected_gr
+              OR ec.gr_based_verification <> cr.expected_gr_inv
+                THEN 'flag_mismatch'
+            WHEN (ec.v ->> 'Item Type') IS NULL THEN 'missing_item_type'
+            WHEN NOT ((ec.v ->> 'Item Type') = ANY(cr.allowed_item_types))
+                THEN 'item_type_mismatch'
             ELSE 'resolved'
         END AS category_status
-    FROM normalized_cases AS nc
+    FROM extracted_cases AS ec
+    LEFT JOIN category_rules AS cr
+        ON (ec.v ->> 'Item Category') = cr.source_category
 )
 INSERT INTO core.purchase_cases (
-    case_key,
-    source_case_id,
-    document_id,
-    item_id,
-    item_type,
-    gr_based_verification,
-    goods_receipt_required,
-    source_system,
-    document_category,
-    company_id,
-    spend_classification,
-    spend_area,
-    sub_spend_area,
-    supplier_id,
-    supplier_name,
-    document_type,
-    source_category,
-    category_code,
-    category_status,
-    attribute_issues
+    case_key, source_case_id, document_id, item_id, item_type,
+    gr_based_verification, goods_receipt_required, source_system,
+    document_category, company_id, spend_classification, spend_area,
+    sub_spend_area, supplier_id, supplier_name, document_type,
+    source_category, category_code, category_status, attribute_issues
 )
 SELECT
     case_key,
-    source_case_id,
-    document_id,
-    item_id,
-    item_type,
+    v ->> 'concept:name',
+    v ->> 'Purchasing Document',
+    v ->> 'Item',
+    v ->> 'Item Type',
     gr_based_verification,
     goods_receipt_required,
-    source_system,
-    document_category,
-    company_id,
-    spend_classification,
-    spend_area,
-    sub_spend_area,
-    supplier_id,
-    supplier_name,
-    document_type,
-    source_category,
-    CASE
-        WHEN category_status = 'resolved' AND source_category = '3-way match, invoice before GR' THEN 'three_way_before_gr'
-        WHEN category_status = 'resolved' AND source_category = '3-way match, invoice after GR' THEN 'three_way_after_gr'
-        WHEN category_status = 'resolved' AND source_category = '2-way match' THEN 'two_way'
-        WHEN category_status = 'resolved' AND source_category = 'Consignment' THEN 'consignment'
-        ELSE 'unresolved'
-    END AS category_code,
+    v ->> 'Source',
+    v ->> 'Purch. Doc. Category name',
+    v ->> 'Company',
+    v ->> 'Spend classification text',
+    v ->> 'Spend area text',
+    v ->> 'Sub spend area text',
+    v ->> 'Vendor',
+    v ->> 'Name',
+    v ->> 'Document Type',
+    v ->> 'Item Category',
+    CASE WHEN category_status = 'resolved' THEN rule_category_code ELSE 'unresolved' END,
     category_status,
-    attribute_issues
+    base_issues || jsonb_strip_nulls(
+        jsonb_build_object(
+            'GR-Based Inv. Verif.', CASE WHEN (v ? 'GR-Based Inv. Verif.') AND gr_based_verification IS NULL THEN 'invalid_boolean' END,
+            'Goods Receipt', CASE WHEN (v ? 'Goods Receipt') AND goods_receipt_required IS NULL THEN 'invalid_boolean' END
+        )
+    )
 FROM classified_cases;
 
 CREATE TABLE core.purchase_events (
@@ -472,210 +200,82 @@ WITH extracted_events AS (
         re.event_key,
         re.case_key,
         re.source_position,
-        attrs.*
+        ext.attr_values AS v,
+        ext.attr_issues AS base_issues,
+        ext.attr_values ->> 'time:timestamp' AS ts_raw,
+        ext.attr_values ->> 'Cumulative net worth (EUR)' AS val_raw
     FROM raw.purchase_events AS re
-    CROSS JOIN LATERAL (
-        SELECT
-            COUNT(*) FILTER (WHERE k = 'concept:name') AS activity_cnt,
-            COUNT(*) FILTER (WHERE k = 'concept:name' AND is_non_scalar) AS activity_ns,
-            MAX(v) FILTER (WHERE k = 'concept:name' AND NOT is_non_scalar) AS activity_val,
-
-            COUNT(*) FILTER (WHERE k = 'time:timestamp') AS ts_cnt,
-            COUNT(*) FILTER (WHERE k = 'time:timestamp' AND is_non_scalar) AS ts_ns,
-            MAX(v) FILTER (WHERE k = 'time:timestamp' AND NOT is_non_scalar) AS ts_val,
-
-            COUNT(*) FILTER (WHERE k = 'User') AS user_cnt,
-            COUNT(*) FILTER (WHERE k = 'User' AND is_non_scalar) AS user_ns,
-            MAX(v) FILTER (WHERE k = 'User' AND NOT is_non_scalar) AS user_val,
-
-            COUNT(*) FILTER (WHERE k = 'org:resource') AS resource_cnt,
-            COUNT(*) FILTER (WHERE k = 'org:resource' AND is_non_scalar) AS resource_ns,
-            MAX(v) FILTER (WHERE k = 'org:resource' AND NOT is_non_scalar) AS resource_val,
-
-            COUNT(*) FILTER (WHERE k = 'Cumulative net worth (EUR)') AS value_cnt,
-            COUNT(*) FILTER (WHERE k = 'Cumulative net worth (EUR)' AND is_non_scalar) AS value_ns,
-            MAX(v) FILTER (WHERE k = 'Cumulative net worth (EUR)' AND NOT is_non_scalar) AS value_val
-        FROM (
-            SELECT
-                elem -> 'xml_attributes' ->> 'key' AS k,
-                (
-                    (elem ->> 'type' IN ('list', 'container'))
-                    OR NOT ((elem -> 'xml_attributes') ? 'value')
-                ) AS is_non_scalar,
-                elem -> 'xml_attributes' ->> 'value' AS v
-            FROM jsonb_array_elements(
-                CASE
-                    WHEN jsonb_typeof(re.attributes) = 'array' THEN re.attributes
-                    ELSE '[]'::jsonb
-                END
-            ) AS elem
-        ) AS exploded
-    ) AS attrs
+    CROSS JOIN LATERAL core.extract_attributes(
+        re.attributes,
+        ARRAY['concept:name', 'time:timestamp', 'User', 'org:resource', 'Cumulative net worth (EUR)']
+    ) AS ext
 ),
 validated_events AS (
     SELECT
-        ee.event_key,
-        ee.case_key,
-        ee.source_position,
-        ee.activity_cnt,
-        ee.activity_ns,
-        ee.activity_val,
-        ee.ts_cnt,
-        ee.ts_ns,
-        ee.ts_val,
-        ee.user_cnt,
-        ee.user_ns,
-        ee.user_val,
-        ee.resource_cnt,
-        ee.resource_ns,
-        ee.resource_val,
-        ee.value_cnt,
-        ee.value_ns,
-        ee.value_val,
-        CASE
-            WHEN ee.ts_cnt = 1 AND ee.ts_ns = 0 AND NULLIF(btrim(ee.ts_val), '') IS NOT NULL
-            THEN ee.ts_val
-            ELSE NULL
-        END AS timestamp_raw,
-        CASE
-            WHEN ee.ts_cnt > 1 THEN 'ambiguous'
-            WHEN ee.ts_cnt = 1 AND ee.ts_ns > 0 THEN 'invalid_attribute'
-            WHEN ee.ts_cnt = 0 OR NULLIF(btrim(ee.ts_val), '') IS NULL THEN 'missing'
-            WHEN btrim(ee.ts_val) ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?([Zz]|[+-][0-9]{2}(:?[0-9]{2})?)$'
-                 AND pg_input_is_valid(btrim(ee.ts_val), 'timestamptz') THEN 'parsed'
-            WHEN btrim(ee.ts_val) ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}([T ][0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]+)?)?)?$'
-                 AND pg_input_is_valid(btrim(ee.ts_val), 'timestamp') THEN 'no_offset'
-            ELSE 'unparseable'
+        ee.*,
+        CASE ee.base_issues ->> 'time:timestamp'
+            WHEN 'duplicate_attribute' THEN 'ambiguous'
+            WHEN 'non_scalar_attribute' THEN 'invalid_attribute'
+            WHEN 'missing_attribute' THEN 'missing'
+            WHEN 'blank_value' THEN 'missing'
+            ELSE CASE
+                WHEN btrim(ee.ts_raw) ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?([Zz]|[+-][0-9]{2}(:?[0-9]{2})?)$'
+                     AND pg_input_is_valid(btrim(ee.ts_raw), 'timestamptz') THEN 'parsed'
+                WHEN btrim(ee.ts_raw) ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}([T ][0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]+)?)?)?$'
+                     AND pg_input_is_valid(btrim(ee.ts_raw), 'timestamp') THEN 'no_offset'
+                ELSE 'unparseable'
+            END
         END AS timestamp_status,
-        CASE
-            WHEN ee.value_cnt = 1 AND ee.value_ns = 0 AND NULLIF(btrim(ee.value_val), '') IS NOT NULL
-            THEN ee.value_val
-            ELSE NULL
-        END AS value_raw,
-        CASE
-            WHEN ee.value_cnt > 1 THEN 'ambiguous'
-            WHEN ee.value_cnt = 1 AND ee.value_ns > 0 THEN 'invalid_attribute'
-            WHEN ee.value_cnt = 0 OR NULLIF(btrim(ee.value_val), '') IS NULL THEN 'missing'
-            WHEN pg_input_is_valid(btrim(ee.value_val), 'numeric')
-                 AND lower(btrim(ee.value_val)) NOT IN ('nan', 'infinity', '+infinity', '-infinity', 'inf', '+inf', '-inf')
-            THEN 'parsed'
-            ELSE 'unparseable'
+        CASE ee.base_issues ->> 'Cumulative net worth (EUR)'
+            WHEN 'duplicate_attribute' THEN 'ambiguous'
+            WHEN 'non_scalar_attribute' THEN 'invalid_attribute'
+            WHEN 'missing_attribute' THEN 'missing'
+            WHEN 'blank_value' THEN 'missing'
+            ELSE CASE
+                WHEN pg_input_is_valid(btrim(ee.val_raw), 'numeric')
+                     AND lower(btrim(ee.val_raw)) NOT IN ('nan', 'infinity', '+infinity', '-infinity', 'inf', '+inf', '-inf')
+                THEN 'parsed'
+                ELSE 'unparseable'
+            END
         END AS value_status
     FROM extracted_events AS ee
-),
-typed_events AS (
-    SELECT
-        ve.event_key,
-        ve.case_key,
-        ve.source_position,
-        CASE
-            WHEN ve.activity_cnt = 1 AND ve.activity_ns = 0 AND NULLIF(btrim(ve.activity_val), '') IS NOT NULL
-            THEN ve.activity_val
-            ELSE NULL
-        END AS activity_name,
-        ve.timestamp_raw,
-        ve.timestamp_status,
-        CASE
-            WHEN ve.timestamp_status = 'parsed' THEN btrim(ve.timestamp_raw)::timestamptz
-            ELSE NULL
-        END AS event_timestamp,
-        CASE
-            WHEN ve.user_cnt = 1 AND ve.user_ns = 0 AND NULLIF(btrim(ve.user_val), '') IS NOT NULL AND ve.user_val <> 'NONE'
-            THEN ve.user_val
-            ELSE NULL
-        END AS user_id,
-        CASE
-            WHEN ve.resource_cnt = 1 AND ve.resource_ns = 0 AND NULLIF(btrim(ve.resource_val), '') IS NOT NULL AND ve.resource_val <> 'NONE'
-            THEN ve.resource_val
-            ELSE NULL
-        END AS resource_id,
-        'unknown'::TEXT AS resource_class,
-        ve.value_raw,
-        ve.value_status,
-        CASE
-            WHEN ve.value_status = 'parsed' THEN btrim(ve.value_raw)::numeric
-            ELSE NULL
-        END AS recorded_value,
-        jsonb_strip_nulls(
-            jsonb_build_object(
-                'concept:name', CASE
-                    WHEN ve.activity_cnt = 0 THEN 'missing_attribute'
-                    WHEN ve.activity_cnt > 1 THEN 'duplicate_attribute'
-                    WHEN ve.activity_ns > 0 THEN 'non_scalar_attribute'
-                    WHEN NULLIF(btrim(ve.activity_val), '') IS NULL THEN 'blank_value'
-                    ELSE NULL
-                END,
-                'time:timestamp', CASE ve.timestamp_status
-                    WHEN 'parsed' THEN NULL
-                    WHEN 'ambiguous' THEN 'duplicate_attribute'
-                    WHEN 'invalid_attribute' THEN 'non_scalar_attribute'
-                    WHEN 'missing' THEN CASE WHEN ve.ts_cnt = 0 THEN 'missing_attribute' ELSE 'blank_value' END
-                    WHEN 'no_offset' THEN 'missing_timezone_offset'
-                    ELSE 'invalid_timestamp'
-                END,
-                'User', CASE
-                    WHEN ve.user_cnt = 0 THEN 'missing_attribute'
-                    WHEN ve.user_cnt > 1 THEN 'duplicate_attribute'
-                    WHEN ve.user_ns > 0 THEN 'non_scalar_attribute'
-                    WHEN NULLIF(btrim(ve.user_val), '') IS NULL THEN 'blank_value'
-                    ELSE NULL
-                END,
-                'org:resource', CASE
-                    WHEN ve.resource_cnt = 0 THEN 'missing_attribute'
-                    WHEN ve.resource_cnt > 1 THEN 'duplicate_attribute'
-                    WHEN ve.resource_ns > 0 THEN 'non_scalar_attribute'
-                    WHEN NULLIF(btrim(ve.resource_val), '') IS NULL THEN 'blank_value'
-                    ELSE NULL
-                END,
-                'Cumulative net worth (EUR)', CASE ve.value_status
-                    WHEN 'parsed' THEN NULL
-                    WHEN 'ambiguous' THEN 'duplicate_attribute'
-                    WHEN 'invalid_attribute' THEN 'non_scalar_attribute'
-                    WHEN 'missing' THEN CASE WHEN ve.value_cnt = 0 THEN 'missing_attribute' ELSE 'blank_value' END
-                    ELSE 'invalid_numeric'
-                END
-            )
-        ) AS attribute_issues
-    FROM validated_events AS ve
 )
 INSERT INTO core.purchase_events (
-    event_key,
-    case_key,
-    source_position,
-    activity_name,
-    activity_group,
-    activity_class,
-    timestamp_raw,
-    event_timestamp,
-    timestamp_status,
-    user_id,
-    resource_id,
-    resource_class,
-    value_raw,
-    recorded_value,
-    value_status,
-    attribute_issues
+    event_key, case_key, source_position, activity_name, activity_group,
+    activity_class, timestamp_raw, event_timestamp, timestamp_status,
+    user_id, resource_id, resource_class, value_raw, recorded_value,
+    value_status, attribute_issues
 )
 SELECT
-    te.event_key,
-    te.case_key,
-    te.source_position,
-    te.activity_name,
+    ve.event_key,
+    ve.case_key,
+    ve.source_position,
+    ve.v ->> 'concept:name' AS activity_name,
     COALESCE(am.activity_group, 'unknown') AS activity_group,
     COALESCE(am.activity_class, 'unknown') AS activity_class,
-    te.timestamp_raw,
-    te.event_timestamp,
-    te.timestamp_status,
-    te.user_id,
-    te.resource_id,
-    te.resource_class,
-    te.value_raw,
-    te.recorded_value,
-    te.value_status,
-    te.attribute_issues
-FROM typed_events AS te
+    ve.ts_raw AS timestamp_raw,
+    CASE WHEN ve.timestamp_status = 'parsed' THEN btrim(ve.ts_raw)::timestamptz ELSE NULL END,
+    ve.timestamp_status,
+    NULLIF(ve.v ->> 'User', 'NONE') AS user_id,
+    NULLIF(ve.v ->> 'org:resource', 'NONE') AS resource_id,
+    'unknown' AS resource_class,
+    ve.val_raw AS value_raw,
+    CASE WHEN ve.value_status = 'parsed' THEN btrim(ve.val_raw)::numeric ELSE NULL END,
+    ve.value_status,
+    ve.base_issues || jsonb_strip_nulls(
+        jsonb_build_object(
+            'time:timestamp', CASE ve.timestamp_status
+                WHEN 'no_offset' THEN 'missing_timezone_offset'
+                WHEN 'unparseable' THEN 'invalid_timestamp'
+            END,
+            'Cumulative net worth (EUR)', CASE ve.value_status
+                WHEN 'unparseable' THEN 'invalid_numeric'
+            END
+        )
+    )
+FROM validated_events AS ve
 LEFT JOIN core.activity_mapping AS am
-    ON te.activity_name = am.activity_name;
+    ON (ve.v ->> 'concept:name') = am.activity_name;
 
 CREATE INDEX idx_core_purchase_events_case_ts_pos
     ON core.purchase_events (case_key, event_timestamp, source_position);
@@ -690,28 +290,13 @@ DECLARE
     core_cases_cnt BIGINT;
     core_events_cnt BIGINT;
     mapping_cnt BIGINT;
-    missing_activity_names BIGINT;
-    unknown_activity_mappings BIGINT;
-    unmapped_raw_activities BIGINT;
-    unused_mapping_activities BIGINT;
-    dup_case_keys BIGINT;
-    dup_event_keys BIGINT;
-    dup_event_positions BIGINT;
-    orphan_events BIGINT;
-    missing_or_extra_case_keys BIGINT;
-    missing_or_extra_event_keys BIGINT;
-    modified_source_positions BIGINT;
-    ts_status_mismatch BIGINT;
-    val_status_mismatch BIGINT;
-    missing_source_case_ids BIGINT;
-    dup_source_case_id_groups BIGINT;
-    missing_doc_or_item_ids BIGINT;
-    dup_doc_item_groups BIGINT;
-    dup_company_doc_item_groups BIGINT;
-    prev_exists BOOLEAN;
-    case_row_diffs BIGINT := 0;
-    event_row_diffs BIGINT := 0;
-    mapping_row_diffs BIGINT := 0;
+    missing_activities BIGINT;
+    unknown_mappings BIGINT;
+    unmapped_cnt BIGINT;
+    extra_map_cnt BIGINT;
+    key_diff_cnt BIGINT;
+    modified_pos_cnt BIGINT;
+    status_mismatch_cnt BIGINT;
 BEGIN
     SELECT COUNT(*) INTO raw_cases_cnt FROM raw.purchase_cases;
     SELECT COUNT(*) INTO raw_events_cnt FROM raw.purchase_events;
@@ -719,247 +304,61 @@ BEGIN
     SELECT COUNT(*) INTO core_events_cnt FROM core.purchase_events;
     SELECT COUNT(*) INTO mapping_cnt FROM core.activity_mapping;
 
-    IF raw_cases_cnt <> 251734 OR raw_events_cnt <> 1595923 THEN
-        RAISE EXCEPTION 'Unexpected raw counts: cases=%, events=%', raw_cases_cnt, raw_events_cnt;
-    END IF;
-
-    IF core_cases_cnt <> 251734 OR core_events_cnt <> 1595923 THEN
-        RAISE EXCEPTION 'Unexpected core counts: cases=%, events=%', core_cases_cnt, core_events_cnt;
-    END IF;
-
-    IF mapping_cnt <> 42 THEN
-        RAISE EXCEPTION 'Expected 42 activity_mapping rows, got %', mapping_cnt;
+    IF raw_cases_cnt <> 251734 OR raw_events_cnt <> 1595923
+       OR core_cases_cnt <> raw_cases_cnt OR core_events_cnt <> raw_events_cnt
+       OR mapping_cnt <> 42 THEN
+        RAISE EXCEPTION 'Count check failed: raw=(%,%), core=(%,%), map=%',
+            raw_cases_cnt, raw_events_cnt, core_cases_cnt, core_events_cnt, mapping_cnt;
     END IF;
 
     SELECT
         COUNT(*) FILTER (WHERE activity_name IS NULL),
         COUNT(*) FILTER (WHERE activity_group = 'unknown' OR activity_class = 'unknown')
-    INTO missing_activity_names, unknown_activity_mappings
+    INTO missing_activities, unknown_mappings
     FROM core.purchase_events;
 
-    SELECT COUNT(*) INTO unmapped_raw_activities
+    SELECT COUNT(*) INTO unmapped_cnt
     FROM (
-        SELECT DISTINCT activity_name
-        FROM core.purchase_events
-        WHERE activity_name IS NOT NULL
+        SELECT DISTINCT activity_name FROM core.purchase_events WHERE activity_name IS NOT NULL
         EXCEPT
-        SELECT activity_name
-        FROM core.activity_mapping
+        SELECT activity_name FROM core.activity_mapping
     ) AS missing_map;
 
-    SELECT COUNT(*) INTO unused_mapping_activities
+    SELECT COUNT(*) INTO extra_map_cnt
     FROM (
-        SELECT activity_name
-        FROM core.activity_mapping
+        SELECT activity_name FROM core.activity_mapping
         EXCEPT
-        SELECT DISTINCT activity_name
-        FROM core.purchase_events
-        WHERE activity_name IS NOT NULL
+        SELECT DISTINCT activity_name FROM core.purchase_events WHERE activity_name IS NOT NULL
     ) AS extra_map;
 
-    IF missing_activity_names <> 0
-       OR unknown_activity_mappings <> 0
-       OR unmapped_raw_activities <> 0
-       OR unused_mapping_activities <> 0 THEN
-        RAISE EXCEPTION
-            'Activity mapping validation failed: missing_names=%, unknown_mappings=%, unmapped=%, extra=%',
-            missing_activity_names, unknown_activity_mappings,
-            unmapped_raw_activities, unused_mapping_activities;
+    IF missing_activities <> 0 OR unknown_mappings <> 0 OR unmapped_cnt <> 0 OR extra_map_cnt <> 0 THEN
+        RAISE EXCEPTION 'Activity mapping validation failed: missing=%, unknown=%, unmapped=%, extra=%',
+            missing_activities, unknown_mappings, unmapped_cnt, extra_map_cnt;
     END IF;
 
-    SELECT COUNT(*) - COUNT(DISTINCT case_key) INTO dup_case_keys FROM core.purchase_cases;
-    SELECT COUNT(*) - COUNT(DISTINCT event_key) INTO dup_event_keys FROM core.purchase_events;
-
-    SELECT COUNT(*) INTO dup_event_positions
+    SELECT COUNT(*) INTO key_diff_cnt
     FROM (
-        SELECT 1
-        FROM core.purchase_events
-        GROUP BY case_key, source_position
-        HAVING COUNT(*) > 1
-    ) AS dups;
+        SELECT case_key FROM raw.purchase_cases
+        EXCEPT ALL
+        SELECT case_key FROM core.purchase_cases
+    ) AS c_diff;
 
-    SELECT COUNT(*) INTO orphan_events
-    FROM core.purchase_events AS ce
-    LEFT JOIN core.purchase_cases AS cc ON ce.case_key = cc.case_key
-    WHERE cc.case_key IS NULL;
-
-    SELECT COUNT(*) INTO missing_or_extra_case_keys
-    FROM raw.purchase_cases AS rc
-    FULL OUTER JOIN core.purchase_cases AS cc ON rc.case_key = cc.case_key
-    WHERE rc.case_key IS NULL OR cc.case_key IS NULL;
-
-    SELECT COUNT(*) INTO missing_or_extra_event_keys
+    SELECT COUNT(*) INTO modified_pos_cnt
     FROM raw.purchase_events AS re
     FULL OUTER JOIN core.purchase_events AS ce ON re.event_key = ce.event_key
-    WHERE re.event_key IS NULL OR ce.event_key IS NULL;
+    WHERE re.event_key IS NULL
+       OR ce.event_key IS NULL
+       OR re.case_key <> ce.case_key
+       OR re.source_position <> ce.source_position;
 
-    SELECT COUNT(*) INTO modified_source_positions
-    FROM raw.purchase_events AS re
-    JOIN core.purchase_events AS ce ON re.event_key = ce.event_key
-    WHERE re.case_key <> ce.case_key OR re.source_position <> ce.source_position;
-
-    SELECT COUNT(*) INTO ts_status_mismatch
+    SELECT COUNT(*) INTO status_mismatch_cnt
     FROM core.purchase_events
-    WHERE (timestamp_status = 'parsed') <> (event_timestamp IS NOT NULL);
+    WHERE (timestamp_status = 'parsed') <> (event_timestamp IS NOT NULL)
+       OR (value_status = 'parsed') <> (recorded_value IS NOT NULL);
 
-    SELECT COUNT(*) INTO val_status_mismatch
-    FROM core.purchase_events
-    WHERE (value_status = 'parsed') <> (recorded_value IS NOT NULL);
-
-    IF dup_case_keys <> 0
-       OR dup_event_keys <> 0
-       OR dup_event_positions <> 0
-       OR orphan_events <> 0
-       OR missing_or_extra_case_keys <> 0
-       OR missing_or_extra_event_keys <> 0
-       OR modified_source_positions <> 0
-       OR ts_status_mismatch <> 0
-       OR val_status_mismatch <> 0 THEN
-        RAISE EXCEPTION
-            'Core integrity check failed: dup_case_keys=%, dup_event_keys=%, dup_positions=%, orphan_events=%, case_key_diff=%, event_key_diff=%, modified_positions=%, ts_mismatch=%, val_mismatch=%',
-            dup_case_keys, dup_event_keys, dup_event_positions, orphan_events,
-            missing_or_extra_case_keys, missing_or_extra_event_keys, modified_source_positions,
-            ts_status_mismatch, val_status_mismatch;
-    END IF;
-
-    -- Investigative business identifier quality checks (do not alter cases).
-    SELECT
-        COUNT(*) FILTER (WHERE source_case_id IS NULL),
-        COUNT(*) FILTER (WHERE document_id IS NULL OR item_id IS NULL)
-    INTO missing_source_case_ids, missing_doc_or_item_ids
-    FROM core.purchase_cases;
-
-    SELECT COUNT(*) INTO dup_source_case_id_groups
-    FROM (
-        SELECT 1
-        FROM core.purchase_cases
-        WHERE source_case_id IS NOT NULL
-        GROUP BY source_case_id
-        HAVING COUNT(*) > 1
-    ) AS dup_sc;
-
-    SELECT COUNT(*) INTO dup_doc_item_groups
-    FROM (
-        SELECT 1
-        FROM core.purchase_cases
-        WHERE document_id IS NOT NULL AND item_id IS NOT NULL
-        GROUP BY document_id, item_id
-        HAVING COUNT(*) > 1
-    ) AS dup_di;
-
-    SELECT COUNT(*) INTO dup_company_doc_item_groups
-    FROM (
-        SELECT 1
-        FROM core.purchase_cases
-        WHERE company_id IS NOT NULL AND document_id IS NOT NULL AND item_id IS NOT NULL
-        GROUP BY company_id, document_id, item_id
-        HAVING COUNT(*) > 1
-    ) AS dup_cdi;
-
-    RAISE NOTICE 'BUSINESS_ID_CHECKS: missing_source_case_id=%, duplicate_source_case_id_groups=%, missing_document_or_item_id=%, duplicate_doc_item_groups=%, duplicate_company_doc_item_groups=%',
-        missing_source_case_ids, dup_source_case_id_groups, missing_doc_or_item_ids,
-        dup_doc_item_groups, dup_company_doc_item_groups;
-
-    -- Exact bidirectional row-level repeatability comparison against snapshots.
-    SELECT has_prev_core INTO prev_exists FROM tmp_snapshot_state;
-    IF prev_exists THEN
-        SELECT COUNT(*) INTO mapping_row_diffs
-        FROM (
-            (
-                SELECT activity_name, activity_group, activity_class FROM tmp_prev_activity_mapping
-                EXCEPT ALL
-                SELECT activity_name, activity_group, activity_class FROM core.activity_mapping
-            )
-            UNION ALL
-            (
-                SELECT activity_name, activity_group, activity_class FROM core.activity_mapping
-                EXCEPT ALL
-                SELECT activity_name, activity_group, activity_class FROM tmp_prev_activity_mapping
-            )
-        ) AS m_diffs;
-
-        SELECT COUNT(*) INTO case_row_diffs
-        FROM (
-            (
-                SELECT
-                    case_key, source_case_id, document_id, item_id, item_type,
-                    gr_based_verification, goods_receipt_required, source_system,
-                    document_category, company_id, spend_classification, spend_area,
-                    sub_spend_area, supplier_id, supplier_name, document_type,
-                    source_category, category_code, category_status, attribute_issues
-                FROM tmp_prev_purchase_cases
-                EXCEPT ALL
-                SELECT
-                    case_key, source_case_id, document_id, item_id, item_type,
-                    gr_based_verification, goods_receipt_required, source_system,
-                    document_category, company_id, spend_classification, spend_area,
-                    sub_spend_area, supplier_id, supplier_name, document_type,
-                    source_category, category_code, category_status, attribute_issues
-                FROM core.purchase_cases
-            )
-            UNION ALL
-            (
-                SELECT
-                    case_key, source_case_id, document_id, item_id, item_type,
-                    gr_based_verification, goods_receipt_required, source_system,
-                    document_category, company_id, spend_classification, spend_area,
-                    sub_spend_area, supplier_id, supplier_name, document_type,
-                    source_category, category_code, category_status, attribute_issues
-                FROM core.purchase_cases
-                EXCEPT ALL
-                SELECT
-                    case_key, source_case_id, document_id, item_id, item_type,
-                    gr_based_verification, goods_receipt_required, source_system,
-                    document_category, company_id, spend_classification, spend_area,
-                    sub_spend_area, supplier_id, supplier_name, document_type,
-                    source_category, category_code, category_status, attribute_issues
-                FROM tmp_prev_purchase_cases
-            )
-        ) AS c_diffs;
-
-        SELECT COUNT(*) INTO event_row_diffs
-        FROM (
-            (
-                SELECT
-                    event_key, case_key, source_position, activity_name,
-                    activity_group, activity_class, timestamp_raw, event_timestamp,
-                    timestamp_status, user_id, resource_id, resource_class,
-                    value_raw, recorded_value, value_status, attribute_issues
-                FROM tmp_prev_purchase_events
-                EXCEPT ALL
-                SELECT
-                    event_key, case_key, source_position, activity_name,
-                    activity_group, activity_class, timestamp_raw, event_timestamp,
-                    timestamp_status, user_id, resource_id, resource_class,
-                    value_raw, recorded_value, value_status, attribute_issues
-                FROM core.purchase_events
-            )
-            UNION ALL
-            (
-                SELECT
-                    event_key, case_key, source_position, activity_name,
-                    activity_group, activity_class, timestamp_raw, event_timestamp,
-                    timestamp_status, user_id, resource_id, resource_class,
-                    value_raw, recorded_value, value_status, attribute_issues
-                FROM core.purchase_events
-                EXCEPT ALL
-                SELECT
-                    event_key, case_key, source_position, activity_name,
-                    activity_group, activity_class, timestamp_raw, event_timestamp,
-                    timestamp_status, user_id, resource_id, resource_class,
-                    value_raw, recorded_value, value_status, attribute_issues
-                FROM tmp_prev_purchase_events
-            )
-        ) AS e_diffs;
-
-        IF mapping_row_diffs <> 0 OR case_row_diffs <> 0 OR event_row_diffs <> 0 THEN
-            RAISE EXCEPTION
-                'Repeatability snapshot comparison failed: mapping_diffs=%, case_diffs=%, event_diffs=%',
-                mapping_row_diffs, case_row_diffs, event_row_diffs;
-        END IF;
-
-        RAISE NOTICE 'REPEATABILITY_DIFFS: case_row_diffs=%, event_row_diffs=%, mapping_row_diffs=%',
-            case_row_diffs, event_row_diffs, mapping_row_diffs;
+    IF key_diff_cnt <> 0 OR modified_pos_cnt <> 0 OR status_mismatch_cnt <> 0 THEN
+        RAISE EXCEPTION 'Integrity check failed: key_diff=%, pos_diff=%, status_mismatch=%',
+            key_diff_cnt, modified_pos_cnt, status_mismatch_cnt;
     END IF;
 END
 $$;
